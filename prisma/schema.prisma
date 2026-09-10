@@ -53,6 +53,10 @@ enum PositionStatus {
 /// Early Accumulation Engine tracks.
 enum LifecycleStage {
   DISCOVERY
+  /// No meaningful direction this month. Most positions are unchanged in any
+  /// given month, and forcing them into a directional bucket would be false
+  /// precision — HELD says plainly that nothing happened.
+  HELD
   EARLY_ACCUMULATION
   ACCELERATING_CONVICTION
   CONSENSUS
