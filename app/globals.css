@@ -1,26 +1,148 @@
 @import "tailwindcss";
 
+/* ==========================================================================
+   MF ALPHA RADAR — design tokens
+   Dark institutional terminal. Restrained accents, high data density, semantic
+   colour: green = accumulation, red = distribution, amber = watch, blue/violet
+   = neutral intelligence.
+   ========================================================================== */
+
+@theme {
+  --color-base: #07080a;
+  --color-surface: #0b0d11;
+  --color-panel: #0f1217;
+  --color-panel-2: #14181e;
+  --color-elevated: #191e26;
+
+  --color-line: #1c2129;
+  --color-line-strong: #262c36;
+
+  --color-ink: #e8eaee;
+  --color-ink-2: #aab1bd;
+  --color-ink-3: #757d8a;
+  --color-ink-4: #4d545f;
+
+  --color-accum: #35c46a;
+  --color-accum-dim: #1a3d28;
+  --color-dist: #f0533f;
+  --color-dist-dim: #40201c;
+  --color-watch: #d9a441;
+  --color-watch-dim: #3b2f16;
+  --color-intel: #5b8cf6;
+  --color-intel-dim: #1a2540;
+  --color-violet: #9d7bf0;
+  --color-violet-dim: #241d3d;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", "Roboto Mono", Menlo, Consolas, monospace;
+}
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: dark;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html,
+body {
+  background: var(--color-base);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Tabular figures everywhere numbers are compared down a column. */
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
+  letter-spacing: -0.02em;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Section eyebrow: the small uppercase label that structures a terminal. */
+.eyebrow {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-ink-3);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-intel) 35%, transparent);
+}
+
+/* Scrollbars that belong in a terminal rather than a document. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--color-line-strong);
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #333b47;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.fade-up { animation: fade-up 0.28s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.pulse-dot { animation: pulse-dot 2.4s ease-in-out infinite; }
+
+@keyframes shimmer {
+  100% { transform: translateX(100%); }
+}
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--color-panel-2);
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.045), transparent);
+  animation: shimmer 1.6s infinite;
+}
+
+/* Recharts overrides so charts inherit the terminal palette. */
+.recharts-cartesian-axis-tick text {
+  fill: var(--color-ink-4);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+.recharts-cartesian-grid line {
+  stroke: var(--color-line);
+}
+.recharts-curve.recharts-tooltip-cursor {
+  stroke: var(--color-line-strong);
+}
+.recharts-rectangle.recharts-tooltip-cursor {
+  fill: rgba(255, 255, 255, 0.03);
 }
