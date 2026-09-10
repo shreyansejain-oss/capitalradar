@@ -1,0 +1,1028 @@
+// MF ALPHA RADAR — canonical data model
+// -----------------------------------------------------------------------------
+// Design rules encoded here (see ARCHITECTURE.md / DATA_DICTIONARY.md):
+//  1. Monthly portfolio snapshots are IMMUTABLE. A restated source file creates a
+//     NEW version row; nothing is ever overwritten. (Fund, periodEnd, version)
+//  2. Every fact carries provenance: LIVE (ingested from a real source) or DEMO
+//     (clearly-labelled simulated data). The two are never mixed at query time.
+//  3. Every ingested row is traceable to a ScrapeJob -> ScrapeArtifact (source URL,
+//     fetch timestamp, HTTP status, sha256, parser version).
+//  4. Derived/model metrics (scores, DNA, stages) live in their own tables and are
+//     always labelled as model-derived in the UI.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================ ENUMS ==========================================
+
+enum Provenance {
+  LIVE
+  DEMO
+}
+
+enum FundCategory {
+  FLEXICAP
+  LARGE_CAP
+  LARGE_AND_MID_CAP
+  MID_CAP
+  SMALL_CAP
+  FOCUSED
+  VALUE
+  CONTRA
+  MULTICAP
+  ELSS
+  AGGRESSIVE_HYBRID
+  OTHER
+}
+
+enum PositionStatus {
+  INITIATED
+  ADDED
+  UNCHANGED
+  REDUCED
+  EXITED
+}
+
+/// Institutional-ownership lifecycle. Order matters: it is the progression the
+/// Early Accumulation Engine tracks.
+enum LifecycleStage {
+  DISCOVERY
+  EARLY_ACCUMULATION
+  ACCELERATING_CONVICTION
+  CONSENSUS
+  CROWDED
+  DISTRIBUTION
+}
+
+enum SignalType {
+  STRONG_ACCUMULATION
+  DISTRIBUTION
+  EARLY_SIGNAL
+  DISAGREEMENT
+  SECTOR_ROTATION
+  CROWDING
+  NEW_CONVICTION
+}
+
+enum SignalStrength {
+  LOW
+  MODERATE
+  HIGH
+  EXTREME
+}
+
+enum AssetType {
+  EQUITY
+  DEBT
+  CASH
+  DERIVATIVE
+  MF_UNIT
+  REIT_INVIT
+  OTHER
+}
+
+enum ScrapeStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  PARTIAL
+  FAILED
+  NEEDS_REVIEW
+  SKIPPED_UNCHANGED
+}
+
+enum SourceHealth {
+  HEALTHY
+  DELAYED
+  FAILED
+  UNKNOWN
+}
+
+enum SourceKind {
+  AMFI
+  AMC_PORTFOLIO
+  AMC_FACTSHEET
+  EXCHANGE
+  PRICE_API
+  MANUAL_UPLOAD
+  SYNTHETIC
+}
+
+enum FileType {
+  CSV
+  XLS
+  XLSX
+  PDF
+  HTML
+  JSON
+  TXT
+  ZIP
+  UNKNOWN
+}
+
+enum IssueSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum ResolutionMethod {
+  ISIN
+  NSE_SYMBOL
+  BSE_CODE
+  ALIAS_TABLE
+  NORMALIZED_NAME
+  FUZZY
+  MANUAL
+  UNRESOLVED
+}
+
+enum BetStatus {
+  WATCHING
+  OPEN
+  CLOSED
+  INVALIDATED
+}
+
+// ============================ DATA ACQUISITION ===============================
+
+model DataSource {
+  id             String       @id @default(cuid())
+  /// Stable adapter key, e.g. "amfi.nav", "hdfc.portfolio", "demo.generator"
+  key            String       @unique
+  name           String
+  kind           SourceKind
+  baseUrl        String?
+  robotsUrl      String?
+  /// Minimum milliseconds between requests to this source.
+  rateLimitMs    Int          @default(2000)
+  /// Adapter code version. Bumped whenever parsing logic changes.
+  parserVersion  String       @default("1.0.0")
+  enabled        Boolean      @default(true)
+  provenance     Provenance   @default(LIVE)
+  health         SourceHealth @default(UNKNOWN)
+  /// SLA: how many days after month-end this source is expected to publish.
+  expectedLagDays Int         @default(15)
+  lastSuccessAt  DateTime?
+  lastAttemptAt  DateTime?
+  notes          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  jobs      ScrapeJob[]
+  artifacts ScrapeArtifact[]
+  fundHouse   FundHouse? @relation(fields: [fundHouseId], references: [id])
+  fundHouseId String?
+
+  @@index([kind, enabled])
+}
+
+model ScrapeJob {
+  id            String       @id @default(cuid())
+  source        DataSource   @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  sourceId      String
+  /// Logical target, e.g. "2026-08 monthly portfolio" or "nav 2026-09-10"
+  target        String
+  status        ScrapeStatus @default(PENDING)
+  parserVersion String
+  startedAt     DateTime     @default(now())
+  finishedAt    DateTime?
+  durationMs    Int?
+  attempt       Int          @default(1)
+  /// Counters — never silently zero: a SUCCESS with 0 rows raises a quality issue.
+  filesDiscovered Int        @default(0)
+  filesFetched    Int        @default(0)
+  rowsParsed      Int        @default(0)
+  rowsPersisted   Int        @default(0)
+  rowsRejected    Int        @default(0)
+  /// Human-readable summary written by the adapter.
+  summary       String?
+  /// Set when the adapter believes the site structure changed.
+  needsReview   Boolean      @default(false)
+  reviewReason  String?
+  provenance    Provenance   @default(LIVE)
+
+  artifacts ScrapeArtifact[]
+  errors    ScrapeError[]
+  issues    DataQualityIssue[]
+  snapshots MonthlyPortfolioSnapshot[]
+
+  @@index([sourceId, startedAt])
+  @@index([status, startedAt])
+}
+
+model ScrapeArtifact {
+  id           String     @id @default(cuid())
+  job          ScrapeJob  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId        String
+  source       DataSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  sourceId     String
+  sourceUrl    String
+  fetchedAt    DateTime   @default(now())
+  httpStatus   Int?
+  fileType     FileType   @default(UNKNOWN)
+  contentType  String?
+  byteSize     Int?
+  /// sha256 of raw bytes — the duplicate-detection and immutability key.
+  sha256       String
+  /// Path in the artifact store (local FS or object storage) of the ORIGINAL file.
+  storagePath  String?
+  etag         String?
+  lastModified String?
+  parserVersion String
+  extractionStatus ScrapeStatus @default(PENDING)
+  extractionNotes  String?
+
+  snapshots MonthlyPortfolioSnapshot[]
+
+  @@unique([sourceId, sha256])
+  @@index([fetchedAt])
+}
+
+model ScrapeError {
+  id        String    @id @default(cuid())
+  job       ScrapeJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId     String
+  stage     String
+  message   String
+  detail    String?
+  url       String?
+  fatal     Boolean   @default(false)
+  createdAt DateTime  @default(now())
+
+  @@index([jobId, createdAt])
+}
+
+model DataQualityIssue {
+  id         String        @id @default(cuid())
+  job        ScrapeJob?    @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  jobId      String?
+  snapshot   MonthlyPortfolioSnapshot? @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  snapshotId String?
+  /// Rule key, e.g. WEIGHT_SUM_OUT_OF_RANGE, NEGATIVE_WEIGHT, DUPLICATE_HOLDING
+  rule       String
+  severity   IssueSeverity @default(WARNING)
+  message    String
+  context    Json?
+  resolved   Boolean       @default(false)
+  createdAt  DateTime      @default(now())
+
+  @@index([rule, severity, resolved])
+  @@index([snapshotId])
+}
+
+// ============================ FUND UNIVERSE ==================================
+
+model FundHouse {
+  id          String   @id @default(cuid())
+  name        String
+  shortName   String   @unique
+  amfiCode    String?  @unique
+  website     String?
+  portfolioDisclosureUrl String?
+  provenance  Provenance @default(LIVE)
+  createdAt   DateTime @default(now())
+
+  funds    Fund[]
+  managers FundManager[]
+  sources  DataSource[]
+}
+
+model Fund {
+  id           String       @id @default(cuid())
+  house        FundHouse    @relation(fields: [houseId], references: [id], onDelete: Cascade)
+  houseId      String
+  name         String
+  shortName    String
+  /// AMFI scheme code for the growth/direct plan used as the canonical series.
+  amfiSchemeCode String?    @unique
+  isin         String?
+  category     FundCategory
+  benchmark    String?
+  inceptionDate DateTime?
+  /// Latest reported AUM in INR crore.
+  aumCr        Float?
+  expenseRatio Float?
+  /// Whether this fund is part of the tracked "quality universe".
+  inUniverse   Boolean      @default(true)
+  active       Boolean      @default(true)
+  provenance   Provenance   @default(LIVE)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  snapshots     MonthlyPortfolioSnapshot[]
+  holdings      FundHolding[]
+  transactions  FundTransaction[]
+  performances  FundPerformance[]
+  qualityScores FundQualityScore[]
+  sectorExposures SectorExposure[]
+  tenures       ManagerTenure[]
+  navPoints     FundNav[]
+
+  @@index([category, inUniverse])
+  @@index([provenance])
+}
+
+model FundManager {
+  id         String     @id @default(cuid())
+  house      FundHouse  @relation(fields: [houseId], references: [id], onDelete: Cascade)
+  houseId    String
+  name       String
+  /// Deterministic slug for URLs + dedupe: house-shortname + normalized name.
+  slug       String     @unique
+  bio        String?
+  since      DateTime?
+  provenance Provenance @default(LIVE)
+  createdAt  DateTime   @default(now())
+
+  tenures      ManagerTenure[]
+  dna          ManagerDna[]
+  transactions ManagerTransaction[]
+}
+
+/// A manager's stewardship of a fund over a period. Enables point-in-time
+/// attribution: a portfolio change is only credited to whoever managed it then.
+model ManagerTenure {
+  id         String      @id @default(cuid())
+  manager    FundManager @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  managerId  String
+  fund       Fund        @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId     String
+  startDate  DateTime
+  endDate    DateTime?
+  isPrimary  Boolean     @default(true)
+
+  @@unique([managerId, fundId, startDate])
+  @@index([fundId, startDate])
+}
+
+// ============================ SECURITIES =====================================
+
+model Sector {
+  id         String   @id @default(cuid())
+  name       String   @unique
+  /// Coarse grouping used by the rotation map, e.g. "Financials".
+  macroGroup String?
+  createdAt  DateTime @default(now())
+
+  stocks    Stock[]
+  exposures SectorExposure[]
+  aggregates SectorAggregate[]
+}
+
+model Stock {
+  id            String   @id @default(cuid())
+  /// Canonical identity, ISIN preferred.
+  isin          String?  @unique
+  nseSymbol     String?  @unique
+  bseCode       String?  @unique
+  name          String
+  /// Uppercased, suffix-stripped name used for deterministic matching.
+  normalizedName String  @unique
+  slug          String   @unique
+  sector        Sector?  @relation(fields: [sectorId], references: [id])
+  sectorId      String?
+  industry      String?
+  /// Latest market cap in INR crore.
+  marketCapCr   Float?
+  marketCapBand String?
+  listed        Boolean  @default(true)
+  /// Set when the source stopped reporting the name (delisting/merger) — kept for
+  /// survivorship-bias-aware backtesting.
+  delistedOn    DateTime?
+  provenance    Provenance @default(LIVE)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  aliases      StockAlias[]
+  holdings     FundHolding[]
+  transactions FundTransaction[]
+  managerTransactions ManagerTransaction[]
+  prices       StockPrice[]
+  monthlyStats StockMonthlyStat[]
+  signals      Signal[]
+  bets         Bet[]
+  paperPositions PaperPosition[]
+  fundamentals StockFundamental[]
+
+  @@index([sectorId])
+  @@index([provenance])
+}
+
+/// Entity-resolution memory: every raw security string ever seen, and what it
+/// resolved to. Makes resolution deterministic and auditable over time.
+model StockAlias {
+  id         String           @id @default(cuid())
+  stock      Stock            @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId    String
+  rawName    String
+  normalized String
+  isin       String?
+  method     ResolutionMethod
+  confidence Float            @default(1)
+  /// Number of times this alias has been seen — feeds the review queue.
+  hits       Int              @default(1)
+  verified   Boolean          @default(false)
+  createdAt  DateTime         @default(now())
+
+  @@unique([normalized, isin])
+  @@index([stockId])
+}
+
+/// Raw security strings that could NOT be resolved confidently. Never guessed
+/// into a stock — surfaced for manual review instead.
+model UnresolvedSecurity {
+  id         String   @id @default(cuid())
+  rawName    String
+  normalized String   @unique
+  isin       String?
+  assetType  AssetType @default(EQUITY)
+  hits       Int      @default(1)
+  bestGuessStockId String?
+  bestGuessScore   Float?
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  resolved    Boolean  @default(false)
+}
+
+model StockPrice {
+  id         String     @id @default(cuid())
+  stock      Stock      @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId    String
+  date       DateTime   @db.Date
+  open       Float?
+  high       Float?
+  low        Float?
+  close      Float
+  volume     Float?
+  /// Adjusted close used by the backtester.
+  adjClose   Float?
+  provenance Provenance @default(LIVE)
+
+  @@unique([stockId, date])
+  @@index([date])
+}
+
+/// Optional fundamentals used by the earnings-momentum inputs. Absent data must
+/// degrade the signal gracefully, never be imputed.
+model StockFundamental {
+  id            String     @id @default(cuid())
+  stock         Stock      @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId       String
+  periodEnd     DateTime   @db.Date
+  revenueCr     Float?
+  ebitdaCr      Float?
+  patCr         Float?
+  eps           Float?
+  yoyRevenueGrowth Float?
+  yoyPatGrowth  Float?
+  pe            Float?
+  pb            Float?
+  roe           Float?
+  provenance    Provenance @default(LIVE)
+
+  @@unique([stockId, periodEnd])
+}
+
+// ============================ PORTFOLIO SNAPSHOTS ============================
+
+/// One immutable ingestion of one fund's portfolio for one month-end.
+model MonthlyPortfolioSnapshot {
+  id          String     @id @default(cuid())
+  fund        Fund       @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId      String
+  /// Month-end the portfolio refers to (always last calendar day of month).
+  periodEnd   DateTime   @db.Date
+  /// Monotonic per (fund, periodEnd). A restatement creates version+1.
+  version     Int        @default(1)
+  /// Exactly one version per (fund, periodEnd) is current.
+  isCurrent   Boolean    @default(true)
+  job         ScrapeJob? @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  jobId       String?
+  artifact    ScrapeArtifact? @relation(fields: [artifactId], references: [id], onDelete: SetNull)
+  artifactId  String?
+  sourceUrl   String?
+  parserVersion String   @default("1.0.0")
+  /// Reported net assets of the scheme for the month, INR crore.
+  netAssetsCr Float?
+  /// Sum of equity weights as extracted — validated, not assumed.
+  equityWeightSum Float?
+  totalWeightSum  Float?
+  holdingsCount   Int    @default(0)
+  /// False when validation flagged the extraction; such snapshots are excluded
+  /// from analytics until reviewed.
+  validated   Boolean    @default(false)
+  provenance  Provenance @default(LIVE)
+  ingestedAt  DateTime   @default(now())
+
+  holdings     FundHolding[]
+  transactions FundTransaction[]
+  issues       DataQualityIssue[]
+  sectorExposures SectorExposure[]
+
+  @@unique([fundId, periodEnd, version])
+  @@index([periodEnd, isCurrent])
+  @@index([provenance, periodEnd])
+}
+
+model FundHolding {
+  id           String     @id @default(cuid())
+  snapshot     MonthlyPortfolioSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  snapshotId   String
+  fund         Fund       @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId       String
+  stock        Stock?     @relation(fields: [stockId], references: [id], onDelete: SetNull)
+  stockId      String?
+  snapshotDate DateTime   @db.Date
+  /// Raw string exactly as it appeared in the source file (audit trail).
+  rawName      String
+  rawIsin      String?
+  assetType    AssetType  @default(EQUITY)
+  shares       Float?
+  marketValueCr Float?
+  portfolioWeight Float
+  /// Denormalized month-over-month deltas, computed by the transaction engine.
+  previousWeight   Float?
+  weightChange     Float?
+  sharesChange     Float?
+  marketValueChange Float?
+  positionStatus   PositionStatus?
+  /// How the raw name was mapped to a canonical Stock.
+  resolutionMethod ResolutionMethod @default(UNRESOLVED)
+  resolutionConfidence Float @default(0)
+  provenance   Provenance @default(LIVE)
+
+  @@unique([snapshotId, rawName, rawIsin])
+  @@index([fundId, snapshotDate])
+  @@index([stockId, snapshotDate])
+  @@index([snapshotDate, stockId, positionStatus])
+}
+
+/// Derived: what a fund did to a position between two consecutive month-ends.
+model FundTransaction {
+  id            String         @id @default(cuid())
+  fund          Fund           @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId        String
+  stock         Stock          @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId       String
+  snapshot      MonthlyPortfolioSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  snapshotId    String
+  periodEnd     DateTime       @db.Date
+  previousPeriodEnd DateTime?  @db.Date
+  status        PositionStatus
+  previousWeight Float
+  currentWeight  Float
+  /// Basis points, = (currentWeight - previousWeight) * 100.
+  weightChangeBps Float
+  sharesChange   Float?
+  marketValueChangeCr Float?
+  /// Weight change scaled by fund AUM — the rupee-relevance of the move.
+  estimatedFlowCr Float?
+  provenance    Provenance     @default(LIVE)
+
+  @@unique([fundId, stockId, periodEnd])
+  @@index([periodEnd, status])
+  @@index([stockId, periodEnd])
+}
+
+/// Derived: the same diff attributed to the manager(s) running the fund then.
+model ManagerTransaction {
+  id            String         @id @default(cuid())
+  manager       FundManager    @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  managerId     String
+  stock         Stock          @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId       String
+  fundId        String
+  periodEnd     DateTime       @db.Date
+  status        PositionStatus
+  weightChangeBps Float
+  estimatedFlowCr Float?
+  provenance    Provenance     @default(LIVE)
+
+  @@unique([managerId, fundId, stockId, periodEnd])
+  @@index([managerId, periodEnd])
+}
+
+model SectorExposure {
+  id         String   @id @default(cuid())
+  fund       Fund     @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId     String
+  sector     Sector   @relation(fields: [sectorId], references: [id], onDelete: Cascade)
+  sectorId   String
+  snapshot   MonthlyPortfolioSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  snapshotId String
+  periodEnd  DateTime @db.Date
+  weight     Float
+  previousWeight Float?
+  weightChangeBps Float?
+  holdingsCount Int   @default(0)
+  provenance Provenance @default(LIVE)
+
+  @@unique([fundId, sectorId, periodEnd])
+  @@index([periodEnd, sectorId])
+}
+
+/// Derived per-sector monthly aggregate across the whole tracked universe.
+model SectorAggregate {
+  id            String   @id @default(cuid())
+  sector        Sector   @relation(fields: [sectorId], references: [id], onDelete: Cascade)
+  sectorId      String
+  periodEnd     DateTime @db.Date
+  aggregateWeight Float
+  weightChangeBps Float
+  fundsBuying   Int      @default(0)
+  fundsSelling  Int      @default(0)
+  netFundCount  Int      @default(0)
+  estimatedNetFlowCr Float?
+  trend3mBps    Float?
+  trend6mBps    Float?
+  trend12mBps   Float?
+  /// 0-100 model-derived rotation momentum score.
+  momentumScore Float?
+  provenance    Provenance @default(LIVE)
+
+  @@unique([sectorId, periodEnd])
+  @@index([periodEnd])
+}
+
+// ============================ PERFORMANCE & QUALITY ==========================
+
+model FundNav {
+  id         String     @id @default(cuid())
+  fund       Fund       @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId     String
+  date       DateTime   @db.Date
+  nav        Float
+  provenance Provenance @default(LIVE)
+
+  @@unique([fundId, date])
+  @@index([date])
+}
+
+model FundPerformance {
+  id         String     @id @default(cuid())
+  fund       Fund       @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId     String
+  asOf       DateTime   @db.Date
+  return1y   Float?
+  return3y   Float?
+  return5y   Float?
+  alpha1y    Float?
+  alpha3y    Float?
+  alpha5y    Float?
+  beta       Float?
+  stdDev     Float?
+  sharpe     Float?
+  sortino    Float?
+  maxDrawdown Float?
+  /// Fraction of down-months the fund beat its benchmark.
+  downsideCapture Float?
+  /// Fraction of rolling 3Y windows with positive alpha.
+  rollingWinRate Float?
+  provenance Provenance @default(LIVE)
+
+  @@unique([fundId, asOf])
+}
+
+/// Model-derived. Component values are stored so the UI can show the maths.
+model FundQualityScore {
+  id            String   @id @default(cuid())
+  fund          Fund     @relation(fields: [fundId], references: [id], onDelete: Cascade)
+  fundId        String
+  asOf          DateTime @db.Date
+  score         Float
+  alpha3yScore  Float?
+  alpha5yScore  Float?
+  downsideScore Float?
+  consistencyScore Float?
+  rollingScore  Float?
+  portfolioQualityScore Float?
+  momentumScore Float?
+  /// The exact weight vector used, so historical scores stay reproducible.
+  weights       Json
+  /// Inputs that were missing; each missing input widens the confidence band.
+  missingInputs Json?
+  confidence    Float    @default(1)
+  provenance    Provenance @default(LIVE)
+
+  @@unique([fundId, asOf])
+  @@index([asOf, score])
+}
+
+/// Model-derived manager style fingerprint. Explicitly NOT a factual measurement.
+model ManagerDna {
+  id            String      @id @default(cuid())
+  manager       FundManager @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  managerId     String
+  asOf          DateTime    @db.Date
+  quality       Float?
+  growth        Float?
+  value         Float?
+  cyclicals     Float?
+  financials    Float?
+  midcapBias    Float?
+  smallcapBias  Float?
+  concentration Float?
+  turnover      Float?
+  avgHoldingMonths Float?
+  tenureMonths  Int?
+  fundsManaged  Int?
+  aumCr         Float?
+  /// Number of monthly snapshots the fingerprint is computed from.
+  sampleMonths  Int         @default(0)
+  confidence    Float       @default(0)
+  provenance    Provenance  @default(LIVE)
+
+  @@unique([managerId, asOf])
+}
+
+// ============================ SIGNAL LAYER ===================================
+
+/// The core derived table: everything the radar knows about one stock in one month.
+model StockMonthlyStat {
+  id            String   @id @default(cuid())
+  stock         Stock    @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId       String
+  periodEnd     DateTime @db.Date
+
+  // --- Facts (counted directly from holdings) ---
+  owners        Int      @default(0)
+  buyers        Int      @default(0)
+  sellers       Int      @default(0)
+  initiations   Int      @default(0)
+  exits         Int      @default(0)
+  unchanged     Int      @default(0)
+  netBuyers     Int      @default(0)
+  aggregateWeight Float  @default(0)
+  previousAggregateWeight Float?
+  aggregateWeightChangeBps Float @default(0)
+  estimatedNetFlowCr Float?
+  /// Aggregate weight expressed only across funds that own it (conviction depth).
+  avgWeightAmongOwners Float?
+  maxWeight     Float?
+  /// Owners as a share of the eligible universe (funds whose mandate permits it).
+  ownershipBreadth Float?
+  categoriesPresent Int   @default(0)
+  consecutiveAccumulationMonths Int @default(0)
+  consecutiveDistributionMonths Int @default(0)
+
+  // --- Model-derived scores (0-100) ---
+  accumulationScore Float?
+  consensusScore    Float?
+  smartMoneyScore   Float?
+  crowdingScore     Float?
+  disagreementScore Float?
+  earlySignalScore  Float?
+  stage             LifecycleStage?
+  /// Component breakdown + weights, so the UI can render the methodology.
+  scoreBreakdown    Json?
+  provenance    Provenance @default(LIVE)
+
+  @@unique([stockId, periodEnd])
+  @@index([periodEnd, accumulationScore])
+  @@index([periodEnd, stage])
+}
+
+model Signal {
+  id          String         @id @default(cuid())
+  stock       Stock?         @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId     String?
+  sectorId    String?
+  periodEnd   DateTime       @db.Date
+  type        SignalType
+  strength    SignalStrength
+  score       Float
+  headline    String
+  /// Machine-checkable evidence rows; the UI renders these as "WHY?".
+  evidence    Json
+  active      Boolean        @default(true)
+  provenance  Provenance     @default(LIVE)
+  createdAt   DateTime       @default(now())
+
+  history SignalHistory[]
+
+  @@unique([stockId, periodEnd, type])
+  @@index([periodEnd, type, score])
+}
+
+model SignalHistory {
+  id         String     @id @default(cuid())
+  signal     Signal     @relation(fields: [signalId], references: [id], onDelete: Cascade)
+  signalId   String
+  periodEnd  DateTime   @db.Date
+  score      Float
+  strength   SignalStrength
+  note       String?
+  createdAt  DateTime   @default(now())
+
+  @@index([signalId, periodEnd])
+}
+
+// ============================ USER LAYER =====================================
+
+model Bet {
+  id           String    @id @default(cuid())
+  stock        Stock     @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId      String
+  thesis       String
+  entryLow     Float?
+  entryHigh    Float?
+  target       Float?
+  stopLoss     Float?
+  timeHorizon  String?
+  positionSizePct Float?
+  conviction   Int       @default(3)
+  status       BetStatus @default(WATCHING)
+  openedAt     DateTime  @default(now())
+  closedAt     DateTime?
+  closeNote    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([status])
+}
+
+model PaperPortfolio {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  strategyKey String?
+  initialCapital Float @default(1000000)
+  startDate   DateTime @db.Date
+  benchmark   String   @default("NIFTY50")
+  createdAt   DateTime @default(now())
+
+  positions  PaperPosition[]
+  valuations PaperPortfolioValuation[]
+}
+
+model PaperPosition {
+  id          String   @id @default(cuid())
+  portfolio   PaperPortfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  portfolioId String
+  stock       Stock    @relation(fields: [stockId], references: [id], onDelete: Cascade)
+  stockId     String
+  entryDate   DateTime @db.Date
+  entryPrice  Float
+  quantity    Float
+  exitDate    DateTime? @db.Date
+  exitPrice   Float?
+  note        String?
+
+  @@index([portfolioId, entryDate])
+}
+
+model PaperPortfolioValuation {
+  id          String   @id @default(cuid())
+  portfolio   PaperPortfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  portfolioId String
+  date        DateTime @db.Date
+  value       Float
+  benchmarkValue Float?
+  drawdown    Float?
+
+  @@unique([portfolioId, date])
+}
+
+// ============================ BACKTESTING ====================================
+
+model BacktestRun {
+  id          String   @id @default(cuid())
+  strategyKey String
+  name        String
+  params      Json
+  startDate   DateTime @db.Date
+  endDate     DateTime @db.Date
+  initialCapital Float
+  /// Rebalance cadence in months.
+  rebalanceMonths Int  @default(1)
+  /// Trading cost assumption, in bps per side.
+  costBps     Float    @default(30)
+  /// Lag between month-end and the tradeable date, in days. Portfolios are
+  /// disclosed with a lag; ignoring it manufactures look-ahead alpha.
+  disclosureLagDays Int @default(15)
+
+  cagr        Float?
+  xirr        Float?
+  maxDrawdown Float?
+  sharpe      Float?
+  sortino     Float?
+  volatility  Float?
+  winRate     Float?
+  turnover    Float?
+  alphaVsBenchmark Float?
+  benchmarkCagr Float?
+  rolling1y   Json?
+  rolling3y   Json?
+  /// Known limitations for this specific run (survivorship, coverage, lag).
+  caveats     Json?
+  provenance  Provenance @default(LIVE)
+  createdAt   DateTime @default(now())
+
+  trades      BacktestTrade[]
+  equityCurve BacktestEquityPoint[]
+
+  @@index([strategyKey, createdAt])
+}
+
+model BacktestTrade {
+  id        String   @id @default(cuid())
+  run       BacktestRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  runId     String
+  stockId   String
+  symbol    String
+  entryDate DateTime @db.Date
+  entryPrice Float
+  exitDate  DateTime? @db.Date
+  exitPrice Float?
+  weight    Float
+  returnPct Float?
+  /// Why the strategy picked it — traceability for every trade.
+  reason    Json?
+
+  @@index([runId, entryDate])
+}
+
+model BacktestEquityPoint {
+  id        String   @id @default(cuid())
+  run       BacktestRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  runId     String
+  date      DateTime @db.Date
+  value     Float
+  benchmarkValue Float?
+  drawdown  Float?
+  holdings  Int      @default(0)
+
+  @@unique([runId, date])
+}
+
+// ============================ ALERTS & RESEARCH ==============================
+
+model AlertRule {
+  id         String   @id @default(cuid())
+  name       String
+  /// Rule kind, e.g. NEW_INITIATIONS_GTE, WEIGHT_CHANGE_GTE_BPS
+  kind       String
+  params     Json
+  stockId    String?
+  enabled    Boolean  @default(true)
+  channel    String   @default("IN_APP")
+  destination String?
+  lastFiredAt DateTime?
+  createdAt  DateTime @default(now())
+
+  events AlertEvent[]
+}
+
+model AlertEvent {
+  id        String   @id @default(cuid())
+  rule      AlertRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  ruleId    String
+  periodEnd DateTime @db.Date
+  stockId   String?
+  title     String
+  body      String
+  payload   Json?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@unique([ruleId, stockId, periodEnd])
+  @@index([createdAt])
+}
+
+/// The monthly "MF ALPHA LETTER". Generated text is stored alongside the exact
+/// factual context it was grounded in, so every claim stays checkable.
+model ResearchBrief {
+  id         String   @id @default(cuid())
+  periodEnd  DateTime @db.Date
+  title      String
+  /// Markdown body.
+  body       String
+  /// The structured facts handed to the model. Nothing outside this may appear.
+  groundingFacts Json
+  model      String?
+  generatedAt DateTime @default(now())
+  provenance Provenance @default(LIVE)
+
+  @@unique([periodEnd, provenance])
+}
+
+/// Key/value store for engine configuration (score weights, universe rules) so
+/// weights are configurable without a redeploy, and versioned for reproducibility.
+model EngineConfig {
+  id        String   @id @default(cuid())
+  key       String
+  version   Int      @default(1)
+  value     Json
+  active    Boolean  @default(true)
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@unique([key, version])
+}
